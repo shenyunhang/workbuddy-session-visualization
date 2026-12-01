@@ -127,7 +127,7 @@ CSV 带 UTF-8 BOM，Excel 可直接打开；Markdown 适合贴进笔记或仓库
 
 > 下面六张截图用的是**完全虚构的演示数据**（会话标题、工作目录、消息、工具调用全部是编的，
 > 路径形如 `C:/Users/demo/Projects/...`），只用来展示版面，不含任何真实会话内容。
-> 截图由固定时钟生成的演示页自动截取，与当前页面版本一致。
+> 截图由固定时钟生成的演示页截取；版面更新后需按开发文档重新截取。
 
 ### 看板总览
 
@@ -223,16 +223,16 @@ CSV 带 UTF-8 BOM，Excel 可直接打开；Markdown 适合贴进笔记或仓库
 - `python real-browser-test.py --browser all`：**真实浏览器**端到端验收，覆盖 `innerHTML` 解析、
   焦点移交、滚动、aria 状态、事件冒泡、报告下载与离线打开；默认只跑 Chromium，
   `--browser chromium|firefox|webkit|all` 可切换引擎
-  （需 `python -m playwright install firefox webkit`），`WB_CHROME` 可指定 Chromium 路径
+  （需 `python -m playwright install chromium firefox webkit`），`WB_CHROME` 可指定 Chromium 路径
 - `python performance-profile.py`：用完全合成的大规模会话（约 15 MB / 3 万条记录 + 60 个中等会话）
   在真实浏览器里剖析载入、搜索与渲染耗时；全量解析下续解析与翻页输出 `n/a`，不读取任何真实用户数据
 - `python behavior-snapshot.py --save` / `--compare`：把真实浏览器里列表、**八张图表**、抽屉、
   提示页、导出控件、报告选项、时间轴控件以及筛选/搜索/排序后的关键 DOM 输出逐字节比对
-  （47 个 DOM 键，其中 2 个抽屉键仅在对应控件存在时采集），另外比对两处截图哈希作为视觉基线，
+  （47 个 DOM 键；两个抽屉键的控件缺失时直接判失败，不再静默跳过），另外比对两处截图哈希作为视觉基线，
   共 49 个键。用来证明重构没有改变外部行为。
 
-上面三个 Python 工具共用 `browser_test_support.py` 里的路径常量、浏览器探测与
-演示页重生成逻辑；两个 Node 套件共用 `test-support.js` 的 DOM 桩——这两份只是开发脚手架，
+上面三个 Python 工具共用 `browser_test_support.py` 里的路径常量、浏览器探测、启动参数、
+页面打开样板与演示页重生成逻辑；两个 Node 套件共用 `test-support.js` 的 DOM 桩——这两份只是开发脚手架，
 不在公开仓库里，页面运行时也不会引用。
 
 `python demo_gen.py` 用虚构数据生成演示页（真实浏览器测试与文档截图都加载它）；设
