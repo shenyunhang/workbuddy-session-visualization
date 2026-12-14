@@ -943,7 +943,7 @@ const LIMITS = {
   RAW_CACHE_QUERIES: 12,
   CTX_DANGER_PCT: 80,
   CTX_WARN_PCT: 50,
-  CWD_SCAN_CHARS: 32000,   // cwd sits past 8 KB on some 5.9.2 tool records
+  CWD_SCAN_CHARS: 128000,  // cwd sits past 32 KB on a few 5.9.2 tool records
 };
 /** Why a record's raw JSON is not whole. */
 const RAW_CUT_REASON = {TRUNCATED: 1, NOT_INLINED: 2};
@@ -964,7 +964,9 @@ const COMPACT_TYPE_LABEL = {'emergency-auto':'紧急自动', 'pre-message-auto':
   'user-command':'手动触发'};
 const COMPACT_TRIGGER_LABEL = {blocking_limit:'上下文触顶',
   emergency_threshold:'紧急阈值', model_switch:'模型切换'};
+const COMPACT_KIND_LABEL = {auto:'自动'};
 const compactTypeText = compactType => COMPACT_TYPE_LABEL[compactType] || compactType;
+const compactKindText = compactKind => COMPACT_KIND_LABEL[compactKind] || compactKind;
 /* Rare but important records. `ax` is an independent marker on an event, so
    highlighting never changes the kind used for turn/tool statistics. These
    rows are kept even when an old snapshot hits its legacy first-pass cap. */
@@ -2511,8 +2513,10 @@ const RECORD_FIELD_PATTERNS = {
   // 1.5 KB head, so these are matched against the whole message line.
   compactFlag: /"isCompactInternal"\s*:\s*true|"isCompacted"\s*:\s*true|"compactType"\s*:\s*"/,
   compactType: /"compactType"\s*:\s*"([^"]+)"/,
+  compactKind: /"compactionKind"\s*:\s*"([^"]+)"/,
   compactTrigger: /"compactionTrigger"\s*:\s*"([^"]+)"/,
   compactSeq: /"compactionSeq"\s*:\s*(\d+)/,
+  isSummary: /"isSummary"\s*:\s*true/,
   pdError: /"error"\s*:\s*\{/,
   errMessage: /"message"\s*:\s*"([^"]{0,80})"/,
   errCode: /"code"\s*:\s*"([^"]{0,40})"/,
@@ -2535,14 +2539,22 @@ const USAGE_FIELD_PATTERNS = {
   cacheWrite: /"cache_creation_input_tokens"\s*:\s*(-?\d+(?:\.\d+)?)/,
   credit: /"credit"\s*:\s*(-?\d+(?:\.\d+)?)/
 };
+/* providerData.usage carries the same totals under friendlier names. It always
+   accompanies rawUsage in 5.9.2, but older snapshots may have only this one. */
+const NORMALIZED_USAGE_FIELD_PATTERNS = {
+  tokensIn: /"inputTokens"\s*:\s*(-?\d+(?:\.\d+)?)/,
+  tokensOut: /"outputTokens"\s*:\s*(-?\d+(?:\.\d+)?)/
+};
 function accumulateProviderUsage(parseStatistics, providerDataText){
   if(!providerDataText) return;
   const rawUsageText = objectSlice(providerDataText, 'rawUsage');
-  if(!rawUsageText) return;
+  const usageText = rawUsageText || objectSlice(providerDataText, 'usage');
+  if(!usageText) return;
+  const fieldPatterns = rawUsageText ? USAGE_FIELD_PATTERNS : NORMALIZED_USAGE_FIELD_PATTERNS;
   const usageTotals = parseStatistics.usage;
   let seen = false;
-  for(const usageField of Object.keys(USAGE_FIELD_PATTERNS)){
-    const valueMatch = USAGE_FIELD_PATTERNS[usageField].exec(rawUsageText);
+  for(const usageField of Object.keys(fieldPatterns)){
+    const valueMatch = fieldPatterns[usageField].exec(usageText);
     if(!valueMatch) continue;
     const value = +valueMatch[1];
     if(!Number.isFinite(value)) continue;
@@ -2552,7 +2564,7 @@ function accumulateProviderUsage(parseStatistics, providerDataText){
   }
   if(!seen) return;
   usageTotals.requests++;
-  const promptTokensMatch = USAGE_FIELD_PATTERNS.tokensIn.exec(rawUsageText);
+  const promptTokensMatch = fieldPatterns.tokensIn.exec(usageText);
   if(promptTokensMatch){
     const promptTokens = Math.round(+promptTokensMatch[1]);
     if(promptTokens > parseStatistics.peakTokens) parseStatistics.peakTokens = promptTokens;
@@ -2735,12 +2747,16 @@ function classifyAttention(line, rtype, head, providerDataText){
   if(rtype === 'message' && RECORD_FIELD_PATTERNS.compactFlag.test(providerDataText)){
     const compactTypeMatch = RECORD_FIELD_PATTERNS.compactType.exec(providerDataText), compactTriggerMatch = RECORD_FIELD_PATTERNS.compactTrigger.exec(providerDataText);
     const compactSeqMatch = RECORD_FIELD_PATTERNS.compactSeq.exec(providerDataText);
+    const compactKindMatch = RECORD_FIELD_PATTERNS.compactKind.exec(providerDataText);
     const cxType = compactTypeMatch ? compactTypeMatch[1] : '', cxTrigger = compactTriggerMatch ? compactTriggerMatch[1] : '',
       cxSeq = compactSeqMatch ? +
       compactSeqMatch[1] : 0;
+    const cxKind = compactKindMatch ? compactKindMatch[1] : '';
+    const summaryMark = RECORD_FIELD_PATTERNS.isSummary.test(providerDataText) ? '摘要' : '';
     return {ax:'compact', cxType, cxTrigger, cxSeq,
-      axDetail: [cxType && compactTypeText(cxType), cxTrigger && compactTriggerText(cxTrigger),
-        cxSeq && '第 '+cxSeq+' 次'].filter(Boolean).join(' · ')};
+      axDetail: [cxType && compactTypeText(cxType), cxKind && compactKindText(cxKind),
+        cxTrigger && compactTriggerText(cxTrigger), cxSeq && '第 '+cxSeq+' 次', summaryMark]
+        .filter(Boolean).join(' · ')};
   }
   if(rtype === 'message' && RECORD_FIELD_PATTERNS.pdError.test(providerDataText)){
     const errorFieldIndex = providerDataText.indexOf('"error"');
