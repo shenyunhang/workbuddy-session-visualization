@@ -943,7 +943,7 @@ const LIMITS = {
   RAW_CACHE_QUERIES: 12,
   CTX_DANGER_PCT: 80,
   CTX_WARN_PCT: 50,
-  CWD_SCAN_CHARS: 8000,
+  CWD_SCAN_CHARS: 32000,   // cwd sits past 8 KB on some 5.9.2 tool records
 };
 /** Why a record's raw JSON is not whole. */
 const RAW_CUT_REASON = {TRUNCATED: 1, NOT_INLINED: 2};
@@ -2524,6 +2524,41 @@ const RECORD_FIELD_PATTERNS = {
 };
 const RECORD_PREFIX_CHARACTERS = 1500;
 
+/* WorkBuddy 5.9.2 attaches token and credit usage to providerData.rawUsage of
+   each request instead of writing separate model-usage / credit-usage rows.
+   Read those numbers off the already sliced object with a bounded set of
+   regexes, so a multi-kilobyte record still avoids a JSON.parse. */
+const USAGE_FIELD_PATTERNS = {
+  tokensIn: /"prompt_tokens"\s*:\s*(-?\d+(?:\.\d+)?)/,
+  tokensOut: /"completion_tokens"\s*:\s*(-?\d+(?:\.\d+)?)/,
+  cacheRead: /"cache_read_input_tokens"\s*:\s*(-?\d+(?:\.\d+)?)/,
+  cacheWrite: /"cache_creation_input_tokens"\s*:\s*(-?\d+(?:\.\d+)?)/,
+  credit: /"credit"\s*:\s*(-?\d+(?:\.\d+)?)/
+};
+function accumulateProviderUsage(parseStatistics, providerDataText){
+  if(!providerDataText) return;
+  const rawUsageText = objectSlice(providerDataText, 'rawUsage');
+  if(!rawUsageText) return;
+  const usageTotals = parseStatistics.usage;
+  let seen = false;
+  for(const usageField of Object.keys(USAGE_FIELD_PATTERNS)){
+    const valueMatch = USAGE_FIELD_PATTERNS[usageField].exec(rawUsageText);
+    if(!valueMatch) continue;
+    const value = +valueMatch[1];
+    if(!Number.isFinite(value)) continue;
+    seen = true;
+    if(usageField === 'credit') usageTotals.creditFromUsage += value;
+    else usageTotals[usageField] += Math.round(value);
+  }
+  if(!seen) return;
+  usageTotals.requests++;
+  const promptTokensMatch = USAGE_FIELD_PATTERNS.tokensIn.exec(rawUsageText);
+  if(promptTokensMatch){
+    const promptTokens = Math.round(+promptTokensMatch[1]);
+    if(promptTokens > parseStatistics.peakTokens) parseStatistics.peakTokens = promptTokens;
+  }
+}
+
 /* Build one event from an already classified record. Shared by the initial
    parse and by the cache-backed resume, so a resumed record is byte-identical
    to one emitted during the first pass. */
@@ -2664,19 +2699,23 @@ const RECORD_HANDLERS = {
 /* providerData is not always the last field. Slicing to the end of the line
    would let later top-level fields (status, error, ...) look like attention
    markers, so walk the object's braces instead, ignoring quotes and escapes. */
-function providerDataSlice(line){
-  const providerDataIndex = line.indexOf('"providerData"');
-  if(providerDataIndex < 0) return '';
-  let i = providerDataIndex + 14;                 // length of "providerData"
-  while(i < line.length && /\s/.test(line[i])) i++;
-  if(line[i] !== ':') return '';
+/* Slice one JSON object out of raw text by balancing braces, ignoring quotes
+   and escapes. WorkBuddy 5.9.2 puts model names and usage in providerData,
+   which often sits past the 1500-character head, so the parser needs the whole
+   object without paying for a JSON.parse of the record. */
+function objectSlice(text, fieldName){
+  const fieldIndex = text.indexOf('"' + fieldName + '"');
+  if(fieldIndex < 0) return '';
+  let i = fieldIndex + fieldName.length + 2;      // length of "fieldName"
+  while(i < text.length && /\s/.test(text[i])) i++;
+  if(text[i] !== ':') return '';
   i++;
-  while(i < line.length && /\s/.test(line[i])) i++;
-  if(line[i] !== '{') return '';
+  while(i < text.length && /\s/.test(text[i])) i++;
+  if(text[i] !== '{') return '';
   const open = i;
   let depth = 0, quoted = false, escaped = false;
-  for(; i < line.length; i++){
-    const currentCharacter = line[i];
+  for(; i < text.length; i++){
+    const currentCharacter = text[i];
     if(quoted){
       if(escaped) escaped = false;
       else if(currentCharacter === '\\') escaped = true;
@@ -2685,13 +2724,14 @@ function providerDataSlice(line){
     else if(currentCharacter === '{') depth++;
     else if(currentCharacter === '}'){
       depth--;
-      if(!depth) return line.slice(open, i + 1);
+      if(!depth) return text.slice(open, i + 1);
     }
   }
-  return line.slice(open);
+  return text.slice(open);
 }
-function classifyAttention(line, rtype, head){
-  const providerDataText = providerDataSlice(line);
+function providerDataSlice(line){ return objectSlice(line, 'providerData'); }
+function classifyAttention(line, rtype, head, providerDataText){
+  if(providerDataText === undefined) providerDataText = providerDataSlice(line);
   if(rtype === 'message' && RECORD_FIELD_PATTERNS.compactFlag.test(providerDataText)){
     const compactTypeMatch = RECORD_FIELD_PATTERNS.compactType.exec(providerDataText), compactTriggerMatch = RECORD_FIELD_PATTERNS.compactTrigger.exec(providerDataText);
     const compactSeqMatch = RECORD_FIELD_PATTERNS.compactSeq.exec(providerDataText);
@@ -2722,8 +2762,8 @@ function classifyAttention(line, rtype, head){
 /* Attention markers must be classified on both paths. A record whose type sits
    beyond RECORD_PREFIX_CHARACTERS goes through parseUnclassifiedRecord, and would otherwise lose its badge,
    its KPI contribution and its right to bypass the first-pass event cap. */
-function classifyAttentionInRecord(parseStatistics, line, rtype, head){
-  const attention = classifyAttention(line, rtype, head);
+function classifyAttentionInRecord(parseStatistics, line, rtype, head, providerDataText){
+  const attention = classifyAttention(line, rtype, head, providerDataText);
   parseStatistics.curAx = attention;
   if(attention){
     parseStatistics.attentionCount++;
@@ -2746,6 +2786,9 @@ function parseRecordLine(parseStatistics, rawText, budget){
   parseStatistics.curLine = lineIdx;
   parseStatistics.lines++;
   const head = line.length > RECORD_PREFIX_CHARACTERS ? line.slice(0, RECORD_PREFIX_CHARACTERS) : line;
+  // Slice once per record and share it with the model, attention and usage
+  // readers; each of them would otherwise walk the same megabytes again.
+  const providerDataText = providerDataSlice(line);
   const timestampMatch = RECORD_FIELD_PATTERNS.ts.exec(head);
   const stringTimestampMatch = timestampMatch ? null : RECORD_FIELD_PATTERNS.tsString.exec(head);
   const timestamp = timestampMatch ? coerceTimestampToMilliseconds(+timestampMatch[2])
@@ -2753,16 +2796,20 @@ function parseRecordLine(parseStatistics, rawText, budget){
   // every record contributes to the model timeline, even ones whose type we
   // do not recognise; a record without a model field inherits the last known
   // one and is marked inexact
-  updateModelTimeline(parseStatistics, head, lineIdx, timestamp);
+  updateModelTimeline(parseStatistics, head, providerDataText, lineIdx, timestamp);
   const typeMatch = RECORD_FIELD_PATTERNS.type.exec(head);
   if(!typeMatch){
     // parse once for the fallback, and classify attention with the real type
     const slow = parseRecordJson(line, parseStatistics);
-    classifyAttentionInRecord(parseStatistics, line, slow && slow.type != null ? String(slow.type) : '', head);
+    classifyAttentionInRecord(parseStatistics, line, slow && slow.type != null ? String(slow.type) : '', head, providerDataText);
     parseUnclassifiedRecord(parseStatistics, line, budget, slow);
     return;
   }
   const rtype = typeMatch[2];
+  // 5.9.2 has no model-usage records: usage rides along on every request in
+  // providerData.rawUsage. The legacy model-usage branch still owns its own
+  // records, so skip it here to avoid counting them twice.
+  if(rtype !== 'model-usage') accumulateProviderUsage(parseStatistics, providerDataText);
   if(!parseStatistics.cwd){
     // only scanned until the first hit, so this costs nothing once set
     const cwdMatch = RECORD_FIELD_PATTERNS.cwd.exec(line.length > LIMITS.CWD_SCAN_CHARS ? line.slice(0, LIMITS.CWD_SCAN_CHARS) : line);
@@ -2772,7 +2819,7 @@ function parseRecordLine(parseStatistics, rawText, budget){
     if(parseStatistics.firstTs == null || timestamp < parseStatistics.firstTs) parseStatistics.firstTs = timestamp;
     if(parseStatistics.lastTs == null || timestamp > parseStatistics.lastTs) parseStatistics.lastTs = timestamp;
   }
-  const attention = classifyAttentionInRecord(parseStatistics, line, rtype, head);
+  const attention = classifyAttentionInRecord(parseStatistics, line, rtype, head, providerDataText);
   if(attention && attention.ax === 'compact'){
     countCompactionMarker(parseStatistics, attention);
     // compaction records are markers, not assistant turns
@@ -2784,8 +2831,14 @@ function parseRecordLine(parseStatistics, rawText, budget){
   parseUnclassifiedRecord(parseStatistics, line, budget);
 }
 
-function updateModelTimeline(parseStatistics, head, lineIdx, timestamp){
-  const modelMatch = RECORD_FIELD_PATTERNS.modelA.exec(head) || RECORD_FIELD_PATTERNS.modelB.exec(head);
+function updateModelTimeline(parseStatistics, head, providerDataText, lineIdx, timestamp){
+  // WorkBuddy 5.9.2 keeps requestModelName inside providerData, which sits
+  // beyond the head in about 29% of records. Prefer the display name from that
+  // object; fall back to the older top-level "model" field for old snapshots.
+  const modelMatch = RECORD_FIELD_PATTERNS.modelA.exec(providerDataText)
+    || RECORD_FIELD_PATTERNS.modelA.exec(head)
+    || RECORD_FIELD_PATTERNS.modelB.exec(providerDataText)
+    || RECORD_FIELD_PATTERNS.modelB.exec(head);
   const model = modelMatch && modelMatch[2] ? modelMatch[2] : null;
   parseStatistics.modelExact = !!model;
   if(model){
